@@ -1,4 +1,5 @@
 const express = require("express");
+const cors = require("cors");
 const { ethers } = require("ethers");
 require("dotenv").config();
 
@@ -12,6 +13,14 @@ const FORWARDER_ABI = [
 
 const app = express();
 app.use(express.json());
+
+// Разрешаем фронтенд
+app.use(cors({
+  origin: ["http://localhost:3000", "https://ТВОЙ-ДОМЕН-ФРОНТА"]
+}));
+
+// Health check
+app.get("/", (_, res) => res.status(200).send("OK"));
 
 const provider = new ethers.JsonRpcProvider(process.env.POLYGON_RPC_URL);
 const relayerWallet = new ethers.Wallet(process.env.RELAYER_PRIVATE_KEY, provider);
