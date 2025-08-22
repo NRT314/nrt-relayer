@@ -1,8 +1,29 @@
+// server.js
 const express = require("express");
 const cors = require("cors");
 const { ethers } = require("ethers");
 require("dotenv").config();
 
+// --- CORS ---
+const whitelist = [
+  "http://localhost:5173",           // фронтенд на локальной разработке
+  "https://your-production-site.com" // фронтенд в продакшене
+];
+const corsOptions = {
+  origin: function (origin, callback) {
+    if (!origin || whitelist.indexOf(origin) !== -1) {
+      callback(null, true);
+    } else {
+      callback(new Error("Not allowed by CORS"));
+    }
+  }
+};
+
+const app = express();
+app.use(cors(corsOptions));
+app.use(express.json());
+
+// --- Константы и ABI ---
 const FORWARDER_ADDRESS = process.env.FORWARDER_ADDRESS || "0x5b56B2b084F8f4164aa0De2F0a122C004144cbB2";
 const VOTING_ADDRESS = (process.env.VOTING_ADDRESS || "0xCD6e3B6d38Cf4A0f966C96AF6b93A6711273A525").toLowerCase();
 
@@ -11,22 +32,12 @@ const FORWARDER_ABI = [
   "function verify((address from,address to,uint256 value,uint256 gas,uint256 nonce,bytes data) req, bytes signature) external view returns (bool)"
 ];
 
-const app = express();
-app.use(express.json());
-
-// Разрешаем фронтенд
-app.use(cors({
-  origin: ["http://localhost:3000", "https://ТВОЙ-ДОМЕН-ФРОНТА"]
-}));
-
-// Health check
-app.get("/", (_, res) => res.status(200).send("OK"));
-
 const provider = new ethers.JsonRpcProvider(process.env.POLYGON_RPC_URL);
 const relayerWallet = new ethers.Wallet(process.env.RELAYER_PRIVATE_KEY, provider);
 
 const MAX_REQUEST_GAS = BigInt(process.env.MAX_REQUEST_GAS || "800000");
 
+// --- Основной эндпоинт ---
 app.post("/api/relay", async (req, res) => {
   const { request, signature } = req.body;
 
@@ -41,24 +52,24 @@ app.post("/api/relay", async (req, res) => {
   try {
     const forwarder = new ethers.Contract(FORWARDER_ADDRESS, FORWARDER_ABI, relayerWallet);
 
-    // 1) проверка подписи
+    // --- 1) проверка подписи ---
     const isValid = await forwarder.verify(request, signature);
     if (!isValid) {
       return res.status(400).json({ success: false, error: "Signature verification failed" });
     }
 
-    // 2) капаем газ
+    // --- 2) ограничение газа ---
     let gasLimit = BigInt(request.gas || "0");
     if (gasLimit > MAX_REQUEST_GAS) gasLimit = MAX_REQUEST_GAS;
 
-    // 3) симулируем выполнение
+    // --- 3) симуляция выполнения ---
     try {
       await forwarder.callStatic.execute(request, signature, { gasLimit });
     } catch (simErr) {
       return res.status(400).json({ success: false, error: "Execution simulation failed", details: simErr.message });
     }
 
-    // 4) настоящая отправка
+    // --- 4) реальная отправка ---
     const tx = await forwarder.execute(request, signature, { gasLimit });
     const receipt = await tx.wait();
 
