@@ -6,12 +6,14 @@ require("dotenv").config();
 
 // --- CORS ---
 const whitelist = [
-  "http://localhost:5173",           // фронтенд на локальной разработке
-  "https://your-production-site.com" // фронтенд в продакшене
+  "http://localhost:5173",           // локальный фронтенд
+  "https://newrussiatoken.netlify.app", // Netlify
+  "https://newrussia.online"            // новый продакшен домен
 ];
+
 const corsOptions = {
   origin: function (origin, callback) {
-    if (!origin || whitelist.indexOf(origin) !== -1) {
+    if (!origin || whitelist.includes(origin)) {
       callback(null, true);
     } else {
       callback(new Error("Not allowed by CORS"));
@@ -34,7 +36,6 @@ const FORWARDER_ABI = [
 
 const provider = new ethers.JsonRpcProvider(process.env.POLYGON_RPC_URL);
 const relayerWallet = new ethers.Wallet(process.env.RELAYER_PRIVATE_KEY, provider);
-
 const MAX_REQUEST_GAS = BigInt(process.env.MAX_REQUEST_GAS || "800000");
 
 // --- Основной эндпоинт ---
@@ -78,6 +79,11 @@ app.post("/api/relay", async (req, res) => {
     console.error("Relayer error:", err);
     res.status(500).json({ success: false, error: err.message });
   }
+});
+
+// --- Дополнительно: корневой GET для проверки ---
+app.get("/", (req, res) => {
+  res.send("Relayer server is running ✅");
 });
 
 const PORT = process.env.PORT || 3001;
