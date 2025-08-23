@@ -1,3 +1,4 @@
+// server.js
 const express = require("express");
 const cors = require("cors");
 const { ethers } = require("ethers");
@@ -5,7 +6,7 @@ require("dotenv").config();
 
 // --- CORS ---
 const whitelist = [
-  "http://localhost:5173",           // локальный фронтенд
+  "http://localhost:5173",            // локальный фронтенд
   "https://newrussiatoken.netlify.app", // Netlify
   "https://newrussia.online"            // новый продакшен домен
 ];
@@ -15,7 +16,6 @@ const corsOptions = {
     if (!origin || whitelist.includes(origin)) {
       callback(null, true);
     } else {
-      console.warn("❌ Blocked by CORS:", origin);
       callback(new Error("Not allowed by CORS"));
     }
   }
@@ -42,21 +42,16 @@ const MAX_REQUEST_GAS = BigInt(process.env.MAX_REQUEST_GAS || "800000");
 app.post("/api/relay", async (req, res) => {
   const { request, signature } = req.body;
 
-  console.log("📩 Incoming request:", JSON.stringify(request));
-  console.log("🖊 Signature:", signature);
-
-  const network = await provider.getNetwork();
-  console.log("🌐 Relayer connected to chain ID:", network.chainId);
-
-  if (network.chainId !== 137n) {
-    return res.status(500).json({ success: false, error: `Wrong chainId: ${network.chainId}, expected 137` });
-  }
+  console.log("========== Incoming Payload ==========");
+  console.log("Request:", JSON.stringify(request, null, 2));
+  console.log("Signature:", signature);
 
   if (!request || !signature) {
     return res.status(400).json({ success: false, error: "Missing request or signature" });
   }
 
   if ((request.to || "").toLowerCase() !== VOTING_ADDRESS) {
+    console.error("❌ Invalid target contract:", request.to, "expected:", VOTING_ADDRESS);
     return res.status(400).json({ success: false, error: "Invalid target contract" });
   }
 
@@ -64,8 +59,14 @@ app.post("/api/relay", async (req, res) => {
     const forwarder = new ethers.Contract(FORWARDER_ADDRESS, FORWARDER_ABI, relayerWallet);
 
     // --- 1) проверка подписи ---
-    const isValid = await forwarder.verify(request, signature);
-    console.log("🔍 Signature valid?", isValid);
+    let isValid = false;
+    try {
+      isValid = await forwarder.verify(request, signature);
+      console.log("✅ Signature verification result:", isValid);
+    } catch (verifyErr) {
+      console.error("❌ Error during signature verification:", verifyErr);
+      return res.status(400).json({ success: false, error: "Signature verification threw error", details: verifyErr.message });
+    }
 
     if (!isValid) {
       return res.status(400).json({ success: false, error: "Signature verification failed" });
@@ -74,12 +75,14 @@ app.post("/api/relay", async (req, res) => {
     // --- 2) ограничение газа ---
     let gasLimit = BigInt(request.gas || "0");
     if (gasLimit > MAX_REQUEST_GAS) gasLimit = MAX_REQUEST_GAS;
+    console.log("⛽ Using gasLimit:", gasLimit.toString());
 
     // --- 3) симуляция выполнения ---
     try {
       await forwarder.callStatic.execute(request, signature, { gasLimit });
+      console.log("✅ Execution simulation passed");
     } catch (simErr) {
-      console.error("⚠️ Simulation failed:", simErr.message);
+      console.error("❌ Execution simulation failed:", simErr);
       return res.status(400).json({ success: false, error: "Execution simulation failed", details: simErr.message });
     }
 
@@ -87,7 +90,8 @@ app.post("/api/relay", async (req, res) => {
     const tx = await forwarder.execute(request, signature, { gasLimit });
     const receipt = await tx.wait();
 
-    console.log("✅ TX sent:", receipt.transactionHash);
+    console.log("✅ Transaction sent:", receipt.transactionHash);
+
     res.status(200).json({ success: true, txHash: receipt.transactionHash });
   } catch (err) {
     console.error("❌ Relayer error:", err);
@@ -95,7 +99,7 @@ app.post("/api/relay", async (req, res) => {
   }
 });
 
-// --- Проверка живости ---
+// --- Корневой GET для проверки ---
 app.get("/", (req, res) => {
   res.send("Relayer server is running ✅");
 });
