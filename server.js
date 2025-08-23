@@ -120,7 +120,7 @@ app.post("/api/relay", async (req, res) => {
     try {
       recovered = ethers.verifyTypedData(domain, TYPES, norm, signature);
       console.log("👤 Recovered signer:", recovered);
-      console.log("👤 request.from    :", ethers.getAddress(norm.from));
+      console.log("👤 request.from     :", ethers.getAddress(norm.from));
     } catch (e) {
       console.error("❌ Off-chain typed-data verify failed:", e?.message || e);
       return res.status(400).json({ success: false, error: "Off-chain signature recovery failed" });
@@ -188,10 +188,17 @@ app.post("/api/relay", async (req, res) => {
     // real send
     const tx = await forwarder.execute(norm, signature, { gasLimit });
     console.log("🚀 Sent tx:", tx.hash);
+
+    // Wait for 1 block confirmation
     const receipt = await tx.wait(1);
     console.log("✅ Mined:", receipt.transactionHash, "status:", receipt.status);
-
-    return res.status(200).json({ success: true, txHash: receipt.transactionHash });
+    
+    // Always return the initial transaction hash for consistency
+    return res.status(200).json({
+        success: true,
+        txHash: tx.hash,
+    });
+    
   } catch (err) {
     console.error("💥 Relayer error:", err);
     return res.status(500).json({ success: false, error: err?.message || "Internal error" });
