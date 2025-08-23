@@ -1,4 +1,3 @@
-// server.js
 const express = require("express");
 const cors = require("cors");
 const { ethers } = require("ethers");
@@ -16,6 +15,7 @@ const corsOptions = {
     if (!origin || whitelist.includes(origin)) {
       callback(null, true);
     } else {
+      console.warn("❌ Blocked by CORS:", origin);
       callback(new Error("Not allowed by CORS"));
     }
   }
@@ -42,6 +42,16 @@ const MAX_REQUEST_GAS = BigInt(process.env.MAX_REQUEST_GAS || "800000");
 app.post("/api/relay", async (req, res) => {
   const { request, signature } = req.body;
 
+  console.log("📩 Incoming request:", JSON.stringify(request));
+  console.log("🖊 Signature:", signature);
+
+  const network = await provider.getNetwork();
+  console.log("🌐 Relayer connected to chain ID:", network.chainId);
+
+  if (network.chainId !== 137n) {
+    return res.status(500).json({ success: false, error: `Wrong chainId: ${network.chainId}, expected 137` });
+  }
+
   if (!request || !signature) {
     return res.status(400).json({ success: false, error: "Missing request or signature" });
   }
@@ -55,6 +65,8 @@ app.post("/api/relay", async (req, res) => {
 
     // --- 1) проверка подписи ---
     const isValid = await forwarder.verify(request, signature);
+    console.log("🔍 Signature valid?", isValid);
+
     if (!isValid) {
       return res.status(400).json({ success: false, error: "Signature verification failed" });
     }
@@ -67,6 +79,7 @@ app.post("/api/relay", async (req, res) => {
     try {
       await forwarder.callStatic.execute(request, signature, { gasLimit });
     } catch (simErr) {
+      console.error("⚠️ Simulation failed:", simErr.message);
       return res.status(400).json({ success: false, error: "Execution simulation failed", details: simErr.message });
     }
 
@@ -74,14 +87,15 @@ app.post("/api/relay", async (req, res) => {
     const tx = await forwarder.execute(request, signature, { gasLimit });
     const receipt = await tx.wait();
 
+    console.log("✅ TX sent:", receipt.transactionHash);
     res.status(200).json({ success: true, txHash: receipt.transactionHash });
   } catch (err) {
-    console.error("Relayer error:", err);
+    console.error("❌ Relayer error:", err);
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// --- Дополнительно: корневой GET для проверки ---
+// --- Проверка живости ---
 app.get("/", (req, res) => {
   res.send("Relayer server is running ✅");
 });
