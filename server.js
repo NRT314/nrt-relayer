@@ -17,7 +17,6 @@ const corsOptions = {
   },
 };
 
-// ----- App -----
 const app = express();
 app.use(cors(corsOptions));
 app.use(express.json({ limit: "256kb" }));
@@ -25,13 +24,14 @@ app.use(express.json({ limit: "256kb" }));
 // ----- Env / Addresses -----
 const FORWARDER_ADDRESS =
   (process.env.FORWARDER_ADDRESS || "").trim() ||
-  "0xDd65a28DE55c4328Ebd3aED01d6B4779335694AE"; // <-- из фронта
+  "0xDd65a28DE55c4328Ebd3aED01d6B4779335694AE";
 const VOTING_ADDRESS = (
   (process.env.VOTING_ADDRESS || "").trim() ||
-  "0x44b826DCB5F585A4A7eca2fEc645efC711BFa83f" // <-- из фронта
+  "0x44b826DCB5F585A4A7eca2fEc645efC711BFa83f"
 ).toLowerCase();
 
 const MAX_REQUEST_GAS = BigInt(process.env.MAX_REQUEST_GAS || "800000");
+
 const provider = new ethers.JsonRpcProvider(process.env.POLYGON_RPC_URL);
 const relayerWallet = new ethers.Wallet(process.env.RELAYER_PRIVATE_KEY, provider);
 
@@ -56,7 +56,7 @@ const TYPES = {
   ],
 };
 
-// helper: normalize request fields to correct types
+// normalize request to correct types
 function normalizeRequest(req) {
   return {
     from: ethers.getAddress(req.from),
@@ -68,15 +68,14 @@ function normalizeRequest(req) {
   };
 }
 
-// helper: try decode revert reason "Error(string)"
+// try decode Error(string) revert data
 function tryDecodeRevert(dataHex) {
   try {
     if (!dataHex || dataHex === "0x") return null;
     const selector = dataHex.slice(0, 10).toLowerCase();
-    // 0x08c379a0 = Error(string)
     if (selector === "0x08c379a0") {
       const abi = ethers.AbiCoder.defaultAbiCoder();
-      const [, reason] = [selector, abi.decode(["string"], "0x" + dataHex.slice(10))[0]];
+      const reason = abi.decode(["string"], "0x" + dataHex.slice(10))[0];
       return String(reason);
     }
     return null;
@@ -85,7 +84,7 @@ function tryDecodeRevert(dataHex) {
   }
 }
 
-// health check
+// health
 app.get("/", (_req, res) => res.send("Relayer server is running ✅"));
 
 // main endpoint
@@ -106,19 +105,17 @@ app.post("/api/relay", async (req, res) => {
     const network = await provider.getNetwork();
     console.log("🌐 Relayer chainId:", Number(network.chainId));
 
-    // Build EIP-712 domain to mirror frontend exactly
     const domain = {
       name: "MinimalForwarder",
       version: "0.0.1",
-      chainId: Number(network.chainId), // 137 for Polygon
+      chainId: Number(network.chainId),
       verifyingContract: FORWARDER_ADDRESS,
     };
     console.log("🧾 Domain used by server:", domain);
 
-    // normalize request types (uint256 -> BigInt, addresses checksum)
     const norm = normalizeRequest(request);
 
-    // recover signer off-chain
+    // off-chain recover
     let recovered;
     try {
       recovered = ethers.verifyTypedData(domain, TYPES, norm, signature);
@@ -133,7 +130,7 @@ app.post("/api/relay", async (req, res) => {
       return res.status(400).json({ success: false, error: "Recovered signer mismatch" });
     }
 
-    // on-chain nonce check
+    // nonce check
     const onchainNonce = await forwarder.getNonce(norm.from);
     console.log("🔢 Nonce on-chain =", onchainNonce.toString(), "| request.nonce =", norm.nonce.toString());
     if (BigInt(onchainNonce.toString()) !== norm.nonce) {
@@ -151,27 +148,40 @@ app.post("/api/relay", async (req, res) => {
     let gasLimit = norm.gas;
     if (gasLimit > MAX_REQUEST_GAS) gasLimit = MAX_REQUEST_GAS;
 
-    // simulate execute WITHOUT swallowing revert; inspect (success, returndata)
+    // ---- ethers v6: static call ----
     let simOk = false;
     let simRet = "0x";
     try {
-      const [success, ret] = await forwarder.callStatic.execute(norm, signature, { gasLimit });
+      const [success, ret] = await forwarder.execute.staticCall(norm, signature, { gasLimit });
       simOk = success;
       simRet = ret;
-      console.log("🧪 callStatic.execute success =", success);
+      console.log("🧪 execute.staticCall success =", success);
       if (!success) {
         const reason = tryDecodeRevert(ret);
-        console.log("🧪 callStatic revert data =", ret);
+        console.log("🧪 staticCall revert data =", ret);
         if (reason) console.log("🧪 Revert reason:", reason);
       }
     } catch (e) {
-      // some forwarders revert on inner fail — log full error
-      console.error("❌ callStatic.execute threw:", e?.shortMessage || e?.message || e);
-      return res.status(400).json({ success: false, error: "Execution simulation threw", details: String(e?.message || e) });
+      // some forwarders bubble revert; ethers v6 throws
+      const data =
+        e?.data ||
+        e?.info?.error?.data ||
+        e?.error?.data ||
+        e?.value ||
+        e?.shortMessage ||
+        e?.message;
+      const reason = typeof data === "string" ? tryDecodeRevert(data) : null;
+      console.error("❌ execute.staticCall threw:", e?.shortMessage || e?.message || e);
+      return res.status(400).json({
+        success: false,
+        error: "Execution simulation threw",
+        details: String(e?.shortMessage || e?.message || e),
+        reason: reason || undefined,
+      });
     }
 
     if (!simOk) {
-      const reason = tryDecodeRevert(simRet) || "Target call failed (meta-tx). Likely isTrustedForwarder mismatch.";
+      const reason = tryDecodeRevert(simRet) || "Target call failed (meta-tx). Possibly isTrustedForwarder mismatch or business-rule revert.";
       return res.status(400).json({ success: false, error: "Execution simulation failed", reason });
     }
 
