@@ -4,181 +4,187 @@ const cors = require("cors");
 const { ethers } = require("ethers");
 require("dotenv").config();
 
-// --- CORS ---
+// ----- CORS -----
 const whitelist = [
   "http://localhost:5173",
   "https://newrussiatoken.netlify.app",
-  "https://newrussia.online"
+  "https://newrussia.online",
 ];
 const corsOptions = {
-  origin: function (origin, callback) {
-    if (!origin || whitelist.includes(origin)) callback(null, true);
-    else callback(new Error("Not allowed by CORS"));
-  }
+  origin(origin, cb) {
+    if (!origin || whitelist.includes(origin)) return cb(null, true);
+    return cb(new Error("Not allowed by CORS"));
+  },
 };
 
+// ----- App -----
 const app = express();
 app.use(cors(corsOptions));
-app.use(express.json());
+app.use(express.json({ limit: "256kb" }));
 
-// --- Addresses / ABI ---
-const FORWARDER_ADDRESS = process.env.FORWARDER_ADDRESS || "0x5b56B2b084F8f4164aa0De2F0a122C004144cbB2";
-const VOTING_ADDRESS = (process.env.VOTING_ADDRESS || "0x329C14fA17E3AbA3E2e595C1Fe8EE727a99A3d27").toLowerCase();
+// ----- Env / Addresses -----
+const FORWARDER_ADDRESS =
+  (process.env.FORWARDER_ADDRESS || "").trim() ||
+  "0xDd65a28DE55c4328Ebd3aED01d6B4779335694AE"; // <-- из фронта
+const VOTING_ADDRESS = (
+  (process.env.VOTING_ADDRESS || "").trim() ||
+  "0x44b826DCB5F585A4A7eca2fEc645efC711BFa83f" // <-- из фронта
+).toLowerCase();
 
-const FORWARDER_ABI = [
-  "function getNonce(address from) view returns (uint256)",
-  "function verify((address from,address to,uint256 value,uint256 gas,uint256 nonce,bytes data) req, bytes signature) external view returns (bool)",
-  "function execute((address from,address to,uint256 value,uint256 gas,uint256 nonce,bytes data) req, bytes signature) external returns (bool, bytes)"
-];
-
+const MAX_REQUEST_GAS = BigInt(process.env.MAX_REQUEST_GAS || "800000");
 const provider = new ethers.JsonRpcProvider(process.env.POLYGON_RPC_URL);
 const relayerWallet = new ethers.Wallet(process.env.RELAYER_PRIVATE_KEY, provider);
 
-const MAX_REQUEST_GAS = BigInt(process.env.MAX_REQUEST_GAS || "800000");
-const MAX_PRI_FEE_GWEI = process.env.MAX_PRI_FEE_GWEI || "2";
-const MAX_FEE_GWEI = process.env.MAX_FEE_GWEI || "60";
+// ----- Forwarder ABI (OZ-style) -----
+const FORWARDER_ABI = [
+  "function getNonce(address from) view returns (uint256)",
+  "function verify((address from,address to,uint256 value,uint256 gas,uint256 nonce,bytes data) req, bytes signature) view returns (bool)",
+  "function execute((address from,address to,uint256 value,uint256 gas,uint256 nonce,bytes data) req, bytes signature) payable returns (bool, bytes)",
+];
 
-// helper: normalize request fields to correct types for EIP-712 and contract call
+const forwarder = new ethers.Contract(FORWARDER_ADDRESS, FORWARDER_ABI, relayerWallet);
+
+// EIP-712 types
+const TYPES = {
+  ForwardRequest: [
+    { name: "from", type: "address" },
+    { name: "to", type: "address" },
+    { name: "value", type: "uint256" },
+    { name: "gas", type: "uint256" },
+    { name: "nonce", type: "uint256" },
+    { name: "data", type: "bytes" },
+  ],
+};
+
+// helper: normalize request fields to correct types
 function normalizeRequest(req) {
-  // allow value/gas/nonce as strings or numbers
-  const toBig = (v) => (typeof v === "bigint" ? v : BigInt(v));
   return {
-    from: req.from,
-    to: req.to,
-    value: toBig(req.value || 0),
-    gas: toBig(req.gas || 0),
-    nonce: toBig(req.nonce || 0),
-    data: req.data
+    from: ethers.getAddress(req.from),
+    to: ethers.getAddress(req.to),
+    value: BigInt(req.value ?? 0),
+    gas: BigInt(req.gas ?? 0),
+    nonce: BigInt(req.nonce ?? 0),
+    data: req.data,
   };
 }
 
-app.get("/", (req, res) => {
-  res.send("Relayer server is running ✅");
-});
-
-app.post("/api/relay", async (req, res) => {
-  const { request, signature } = req.body || {};
-  if (!request || !signature) {
-    return res.status(400).json({ success: false, error: "Missing request or signature" });
-  }
-
-  // quick safety check: target contract
-  if ((request.to || "").toLowerCase() !== VOTING_ADDRESS) {
-    return res.status(400).json({ success: false, error: "Invalid target contract" });
-  }
-
-  // log incoming payload
-  console.log("📩 Incoming request:", {
-    from: request.from,
-    to: request.to,
-    value: String(request.value),
-    gas: String(request.gas),
-    nonce: String(request.nonce),
-    data: request.data?.slice(0, 18) + "...",
-  });
-  console.log("🖊 Signature:", signature);
-
+// helper: try decode revert reason "Error(string)"
+function tryDecodeRevert(dataHex) {
   try {
-    const network = await provider.getNetwork();
-    const chainId = Number(network.chainId);
-    console.log("🌐 Relayer connected to chain ID:", chainId);
+    if (!dataHex || dataHex === "0x") return null;
+    const selector = dataHex.slice(0, 10).toLowerCase();
+    // 0x08c379a0 = Error(string)
+    if (selector === "0x08c379a0") {
+      const abi = ethers.AbiCoder.defaultAbiCoder();
+      const [, reason] = [selector, abi.decode(["string"], "0x" + dataHex.slice(10))[0]];
+      return String(reason);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
-    // --- EIP-712 domain/types the SERVER uses ---
-    const domainServer = {
+// health check
+app.get("/", (_req, res) => res.send("Relayer server is running ✅"));
+
+// main endpoint
+app.post("/api/relay", async (req, res) => {
+  try {
+    const { request, signature } = req.body || {};
+    if (!request || !signature) {
+      return res.status(400).json({ success: false, error: "Missing request or signature" });
+    }
+
+    console.log("📩 Incoming request:", request);
+    console.log("🖊 Signature:", signature);
+
+    if ((request.to || "").toLowerCase() !== VOTING_ADDRESS) {
+      return res.status(400).json({ success: false, error: "Invalid target contract" });
+    }
+
+    const network = await provider.getNetwork();
+    console.log("🌐 Relayer chainId:", Number(network.chainId));
+
+    // Build EIP-712 domain to mirror frontend exactly
+    const domain = {
       name: "MinimalForwarder",
       version: "0.0.1",
-      chainId, // <— из RPC провайдера (должен быть 137)
-      verifyingContract: FORWARDER_ADDRESS
+      chainId: Number(network.chainId), // 137 for Polygon
+      verifyingContract: FORWARDER_ADDRESS,
     };
-    const types = {
-      ForwardRequest: [
-        { name: "from", type: "address" },
-        { name: "to", type: "address" },
-        { name: "value", type: "uint256" },
-        { name: "gas", type: "uint256" },
-        { name: "nonce", type: "uint256" },
-        { name: "data", type: "bytes" }
-      ]
-    };
+    console.log("🧾 Domain used by server:", domain);
 
-    const reqForSig = normalizeRequest(request);
+    // normalize request types (uint256 -> BigInt, addresses checksum)
+    const norm = normalizeRequest(request);
 
-    // --- Offchain verify (diagnostic): recover signer from signature ---
+    // recover signer off-chain
     let recovered;
     try {
-      recovered = ethers.verifyTypedData(domainServer, types, reqForSig, signature);
+      recovered = ethers.verifyTypedData(domain, TYPES, norm, signature);
+      console.log("👤 Recovered signer:", recovered);
+      console.log("👤 request.from    :", ethers.getAddress(norm.from));
     } catch (e) {
-      console.error("❌ verifyTypedData threw:", e);
+      console.error("❌ Off-chain typed-data verify failed:", e?.message || e);
+      return res.status(400).json({ success: false, error: "Off-chain signature recovery failed" });
     }
 
-    console.log("🧾 Domain used by server:", domainServer);
-    console.log("👤 Recovered signer:", recovered);
-    console.log("👤 request.from    :", request.from);
-
-    if (!recovered || recovered.toLowerCase() !== request.from.toLowerCase()) {
-      return res.status(400).json({
-        success: false,
-        error: "Signature verification failed (offchain)",
-        details: {
-          recovered,
-          expectedFrom: request.from,
-          domainUsedByServer: domainServer
-        }
-      });
+    if (ethers.getAddress(recovered) !== ethers.getAddress(norm.from)) {
+      return res.status(400).json({ success: false, error: "Recovered signer mismatch" });
     }
 
-    // --- Onchain verify via forwarder ---
-    const forwarder = new ethers.Contract(FORWARDER_ADDRESS, FORWARDER_ABI, relayerWallet);
-
-    // Optional: check nonce on-chain to give nicer error
-    try {
-      const onchainNonce = await forwarder.getNonce(request.from);
-      console.log("🔢 Onchain nonce =", onchainNonce.toString(), " | request.nonce =", String(request.nonce));
-    } catch (e) {
-      console.warn("⚠️ getNonce failed (non-critical for diag):", e?.message || e);
+    // on-chain nonce check
+    const onchainNonce = await forwarder.getNonce(norm.from);
+    console.log("🔢 Nonce on-chain =", onchainNonce.toString(), "| request.nonce =", norm.nonce.toString());
+    if (BigInt(onchainNonce.toString()) !== norm.nonce) {
+      return res.status(400).json({ success: false, error: "Nonce mismatch" });
     }
 
-    const isValid = await forwarder.verify(reqForSig, signature);
-    console.log("🔍 forwarder.verify(...) =", isValid);
-
-    if (!isValid) {
-      return res.status(400).json({
-        success: false,
-        error: "Signature verification failed (onchain forwarder.verify)",
-        details: { domainUsedByServer: domainServer }
-      });
+    // forwarder.verify on-chain
+    const okSig = await forwarder.verify(norm, signature);
+    console.log("🔍 forwarder.verify(...) =", okSig);
+    if (!okSig) {
+      return res.status(400).json({ success: false, error: "Signature verification failed (forwarder.verify=false)" });
     }
 
-    // --- Gas limit capping ---
-    let gasLimit = reqForSig.gas;
+    // gas cap
+    let gasLimit = norm.gas;
     if (gasLimit > MAX_REQUEST_GAS) gasLimit = MAX_REQUEST_GAS;
 
-    // --- Simulate ---
+    // simulate execute WITHOUT swallowing revert; inspect (success, returndata)
+    let simOk = false;
+    let simRet = "0x";
     try {
-      await forwarder.callStatic.execute(reqForSig, signature, { gasLimit });
-    } catch (simErr) {
-      return res.status(400).json({
-        success: false,
-        error: "Execution simulation failed",
-        details: simErr.message || String(simErr)
-      });
+      const [success, ret] = await forwarder.callStatic.execute(norm, signature, { gasLimit });
+      simOk = success;
+      simRet = ret;
+      console.log("🧪 callStatic.execute success =", success);
+      if (!success) {
+        const reason = tryDecodeRevert(ret);
+        console.log("🧪 callStatic revert data =", ret);
+        if (reason) console.log("🧪 Revert reason:", reason);
+      }
+    } catch (e) {
+      // some forwarders revert on inner fail — log full error
+      console.error("❌ callStatic.execute threw:", e?.shortMessage || e?.message || e);
+      return res.status(400).json({ success: false, error: "Execution simulation threw", details: String(e?.message || e) });
     }
 
-    // --- Send ---
-    const tx = await forwarder.execute(reqForSig, signature, {
-      gasLimit,
-      maxPriorityFeePerGas: ethers.parseUnits(MAX_PRI_FEE_GWEI, "gwei"),
-      maxFeePerGas: ethers.parseUnits(MAX_FEE_GWEI, "gwei")
-    });
-    console.log("🚀 Sent tx:", tx.hash);
+    if (!simOk) {
+      const reason = tryDecodeRevert(simRet) || "Target call failed (meta-tx). Likely isTrustedForwarder mismatch.";
+      return res.status(400).json({ success: false, error: "Execution simulation failed", reason });
+    }
 
-    const receipt = await tx.wait();
+    // real send
+    const tx = await forwarder.execute(norm, signature, { gasLimit });
+    console.log("🚀 Sent tx:", tx.hash);
+    const receipt = await tx.wait(1);
     console.log("✅ Mined:", receipt.transactionHash, "status:", receipt.status);
 
     return res.status(200).json({ success: true, txHash: receipt.transactionHash });
   } catch (err) {
     console.error("💥 Relayer error:", err);
-    return res.status(500).json({ success: false, error: err.message || String(err) });
+    return res.status(500).json({ success: false, error: err?.message || "Internal error" });
   }
 });
 
